@@ -112,6 +112,8 @@ public:
 			float			mLinearCastThresholdSq;									///< Maximum allowed squared movement before doing a linear cast (determined by inner radius of shape)
 			float			mMaxPenetration;										///< Maximum allowed penetration (determined by inner radius of shape)
 			ContactSettings	mContactSettings;										///< The contact settings for this contact
+			Vec3			mR2 = Vec3::sZero();									///< Contact point on body 2 relative to its center of mass at the time of the hit (only valid if mFractionPlusSlop < 1)
+			Vec3			mRestStep = Vec3::sZero();								///< What body 1 still moves after the hit in the rest of the step, along with body 2 (and body 2 with it if it is casting too)
 		};
 		atomic<uint32>		mIntegrateVelocityReadIdx { 0 };						///< Next active body index to take when integrating velocities
 		CCDBody *			mCCDBodies = nullptr;									///< List of bodies that need to do continuous collision detection

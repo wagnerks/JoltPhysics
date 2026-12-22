@@ -4,6 +4,9 @@
 
 #include "UnitTestFramework.h"
 #include "PhysicsTestContext.h"
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include "Layers.h"
 #include "LoggingContactListener.h"
 #include "LoggingBodyActivationListener.h"
@@ -312,11 +315,14 @@ TEST_SUITE("MotionQualityLinearCastTests")
 		CHECK(activation.Contains(LoggingBodyActivationListener::EType::Activated, box2.GetID()));
 	}
 
-	// Two boxes colliding in the center, linear cast vs fast moving discrete, should tunnel through because all discrete bodies are moved before linear cast bodies are tested
+	// Two boxes colliding in the center, linear cast vs fast moving discrete. The discrete body has moved before the linear cast body is tested, but the
+	// cast is done in their relative motion so it should be found nevertheless
 	TEST_CASE("TestLinearCastBoxVsFastDiscreteBox")
 	{
 		PhysicsTestContext c(1.0f / cFrequency, 1);
 		c.ZeroGravity();
+
+		const float cPenetrationSlop = c.GetSystem()->GetPhysicsSettings().mPenetrationSlop;
 
 		// Register listener
 		LoggingContactListener listener;
@@ -330,13 +336,14 @@ TEST_SUITE("MotionQualityLinearCastTests")
 
 		c.SimulateSingleStep();
 
-		// No collisions should be reported and the bodies should have moved according to their velocity (tunneling through each other)
-		CHECK(listener.GetEntryCount() == 0);
-		CHECK_APPROX_EQUAL(box1.GetPosition(), cPos1 + cVelocity / cFrequency);
-		CHECK_APPROX_EQUAL(box1.GetLinearVelocity(), cVelocity);
+		// The bodies should have collided, body 2 should have moved according to its discrete step and pushed body 1 in front of it
+		CHECK(listener.Contains(LoggingContactListener::EType::Add, box1.GetID(), box2.GetID()));
+		RVec3 new_pos2 = cPos2 - cVelocity / cFrequency;
+		CHECK_APPROX_EQUAL(box1.GetPosition(), new_pos2 - Vec3(2.0f * cBoxExtent, 0, 0), cPenetrationSlop);
+		CHECK_APPROX_EQUAL(box1.GetLinearVelocity(), Vec3::sZero(), 1.0e-4f);
 		CHECK_APPROX_EQUAL(box1.GetAngularVelocity(), Vec3::sZero());
-		CHECK_APPROX_EQUAL(box2.GetPosition(), cPos2 - cVelocity / cFrequency);
-		CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), -cVelocity);
+		CHECK_APPROX_EQUAL(box2.GetPosition(), new_pos2);
+		CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), Vec3::sZero(), 1.0e-4f);
 		CHECK_APPROX_EQUAL(box2.GetAngularVelocity(), Vec3::sZero());
 	}
 
@@ -375,5 +382,113 @@ TEST_SUITE("MotionQualityLinearCastTests")
 		CHECK_APPROX_EQUAL(box2.GetPosition(), new_pos2);
 		CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), new_velocity);
 		CHECK_APPROX_EQUAL(box2.GetAngularVelocity(), Vec3::sZero());
+	}
+
+	// A linear cast box hits another box while both move along with something fast. This should not make a difference to how they end up relative to each other.
+	TEST_CASE("TestLinearCastIndependentOfCommonVelocity")
+	{
+		for (EMotionQuality quality2 : { EMotionQuality::Discrete, EMotionQuality::LinearCast })
+			for (float common_speed : { 0.0f, 1.0f, -1.0f, 2.0f })
+			{
+				PhysicsTestContext c(1.0f / cFrequency, 1);
+				c.ZeroGravity();
+
+				const float cPenetrationSlop = c.GetSystem()->GetPhysicsSettings().mPenetrationSlop;
+				const Vec3 common_velocity = common_speed * cVelocity + Vec3(0, 0, 0.5f * common_speed * cFrequency);
+
+				Body &box1 = c.CreateBox(cPos1, Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::LinearCast, Layers::MOVING, Vec3::sReplicate(cBoxExtent));
+				box1.SetLinearVelocity(common_velocity + 2.0f * cVelocity);
+				Body &box2 = c.CreateBox(cPos2, Quat::sIdentity(), EMotionType::Dynamic, quality2, Layers::MOVING, Vec3::sReplicate(cBoxExtent));
+				box2.SetLinearVelocity(common_velocity);
+				if (common_speed == 0.0f && quality2 == EMotionQuality::LinearCast)
+					box2.SetLinearVelocity(Vec3(0, 1.0e-3f, 0)); // Awake
+
+				c.SimulateSingleStep();
+
+				Vec3 new_velocity = common_velocity + cVelocity;
+				CHECK_APPROX_EQUAL(Vec3(box2.GetPosition() - box1.GetPosition()), Vec3(2.0f * cBoxExtent, 0, 0), 1.1f * cPenetrationSlop);
+				CHECK_APPROX_EQUAL(box1.GetLinearVelocity(), new_velocity, 2.0e-3f);
+				CHECK_APPROX_EQUAL(box2.GetLinearVelocity(), new_velocity, 2.0e-3f);
+
+				// Nor should they lose the velocity they have in common
+				CHECK(Vec3(box1.GetPosition() - cPos1).GetZ() - common_velocity.GetZ() / cFrequency < 1.0e-4f);
+				CHECK(Vec3(box1.GetPosition() - cPos1).GetZ() - common_velocity.GetZ() / cFrequency > -1.0e-4f);
+			}
+	}
+
+	// Boxes rattling inside a fast moving container should stay inside
+	TEST_CASE("TestLinearCastBoxesInMovingContainer")
+	{
+		for (EMotionType container_type : { EMotionType::Kinematic, EMotionType::Dynamic })
+		{
+			PhysicsTestContext c(1.0f / cFrequency, 1);
+			c.ZeroGravity();
+
+			// An open container of thin plates
+			constexpr float cHalfSize = 1.0f;
+			constexpr float cHalfThickness = 0.02f;
+			Ref<StaticCompoundShapeSettings> container = new StaticCompoundShapeSettings;
+			for (int axis = 0; axis < 3; ++axis)
+				for (float side : { -1.0f, 1.0f })
+				{
+					Vec3 extent = Vec3::sReplicate(cHalfSize), position = Vec3::sZero();
+					extent.SetComponent(axis, cHalfThickness);
+					position.SetComponent(axis, side * cHalfSize);
+					container->AddShape(position, Quat::sIdentity(), new BoxShape(extent, 0.01f));
+				}
+			const Vec3 cContainerVelocity(20.0f, 3.0f, 5.0f);
+			BodyCreationSettings settings(container, RVec3::sZero(), Quat::sIdentity(), container_type, Layers::MOVING);
+			settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+			settings.mMassPropertiesOverride.mMass = 100000.0f;
+			settings.mLinearVelocity = cContainerVelocity;
+			settings.mLinearDamping = 0.0f;
+			Body &body = *c.GetBodyInterface().CreateBody(settings);
+			c.GetBodyInterface().AddBody(body.GetID(), EActivation::Activate);
+
+			// Small boxes in it, going every which way relative to it
+			UnitTestRandom random;
+			uniform_real_distribution<float> position_range(-0.8f, 0.8f), velocity_range(-3.0f, 3.0f);
+			Array<Body *> boxes;
+			for (int i = 0; i < 100; ++i)
+			{
+				float x = position_range(random), y = position_range(random), z = position_range(random);
+				Body &box = c.CreateBox(RVec3(x, y, z), Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::LinearCast, Layers::MOVING, Vec3::sReplicate(0.05f));
+				float vx = velocity_range(random), vy = velocity_range(random), vz = velocity_range(random);
+				box.SetLinearVelocity(cContainerVelocity + Vec3(vx, vy, vz));
+				box.SetRestitution(0.5f);
+				boxes.push_back(&box);
+			}
+
+			c.Simulate(5.0f);
+
+			for (const Body *box : boxes)
+			{
+				Vec3 position(body.GetInverseCenterOfMassTransform() * box->GetCenterOfMassPosition());
+				CHECK(position.Abs().ReduceMax() < cHalfSize);
+			}
+		}
+	}
+
+	// Two boxes that hit each other on their way through a thin wall should not be carried through it by the velocity they have in common
+	TEST_CASE("TestLinearCastBoxesHitBeforeWall")
+	{
+		for (EMotionQuality quality2 : { EMotionQuality::Discrete, EMotionQuality::LinearCast })
+		{
+			PhysicsTestContext c(1.0f / cFrequency, 1);
+			c.ZeroGravity();
+
+			c.CreateBox(RVec3(1.5f, 0, 0), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, Vec3(0.01f, 5.0f, 5.0f), EActivation::DontActivate);
+
+			Body &box1 = c.CreateBox(cPos1, Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::LinearCast, Layers::MOVING, Vec3::sReplicate(cBoxExtent));
+			box1.SetLinearVelocity(2.0f * cVelocity);
+			Body &box2 = c.CreateBox(RVec3::sZero(), Quat::sIdentity(), EMotionType::Dynamic, quality2, Layers::MOVING, Vec3::sReplicate(cBoxExtent));
+			box2.SetLinearVelocity(cVelocity);
+
+			c.SimulateSingleStep();
+
+			CHECK(box1.GetPosition().GetX() < 1.5f);
+			if (quality2 == EMotionQuality::LinearCast)
+				CHECK(box2.GetPosition().GetX() < 1.5f);
+		}
 	}
 }

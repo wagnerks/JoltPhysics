@@ -1740,17 +1740,6 @@ void PhysicsSystem::JobPostIntegrateVelocity(PhysicsUpdateContext *ioContext, Ph
 	}
 }
 
-// Helper function to calculate the motion of a body during this CCD step
-inline static Vec3 sCalculateBodyMotion(const Body &inBody, float inDeltaTime)
-{
-	// If the body is linear casting, the body has not yet moved so we need to calculate its motion
-	if (inBody.IsDynamic() && inBody.GetMotionProperties()->GetMotionQuality() == EMotionQuality::LinearCast)
-		return inDeltaTime * inBody.GetLinearVelocity();
-
-	// Body has already moved, so we don't need to correct for anything
-	return Vec3::sZero();
-}
-
 // Helper function that finds the CCD body corresponding to a body (if it exists)
 inline static PhysicsUpdateContext::Step::CCDBody *sGetCCDBody(const Body &inBody, PhysicsUpdateContext::Step *inStep)
 {
@@ -1783,6 +1772,21 @@ inline static PhysicsUpdateContext::Step::CCDBody *sGetCCDBody(const Body &inBod
 	return ccd_body;
 }
 
+// Helper function to calculate how far a body moves in the whole of this step: a hit is searched for in the relative motion of two bodies, so that
+// what moves together does not hit, however fast it goes, and it hits the same whether they both also move along with something or not
+inline static Vec3 sCalculateBodyMotion(const Body &inBody, float inDeltaTime)
+{
+	// A soft body moves its vertices after this
+	return inBody.IsRigidBody() && !inBody.IsStatic()? inDeltaTime * inBody.GetLinearVelocity() : Vec3::sZero();
+}
+
+// Helper function to calculate where a body is at inFraction of this step relative to its current position.
+// If the body has a CCD body it has not yet moved, otherwise it is already where it ends this step.
+inline static Vec3 sCalculateBodyOffset(const PhysicsUpdateContext::Step::CCDBody *inCCDBody, Vec3Arg inMotion, float inFraction)
+{
+	return inCCDBody != nullptr? inFraction * inMotion : (inFraction - 1.0f) * inMotion;
+}
+
 void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep)
 {
 #ifdef JPH_ENABLE_ASSERTS
@@ -1811,10 +1815,6 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 		CCDBody &ccd_body = ioStep->mCCDBodies[idx];
 		const Body &body = mBodyManager.GetBody(ccd_body.mBodyID1);
 
-		// Filter out layers
-		DefaultBroadPhaseLayerFilter broadphase_layer_filter = GetDefaultBroadPhaseLayerFilter(body.GetObjectLayer());
-		DefaultObjectLayerFilter object_layer_filter = GetDefaultLayerFilter(body.GetObjectLayer());
-
 	#ifdef JPH_DEBUG_RENDERER
 		// Draw start and end shape of cast
 		if (sDrawMotionQualityLinearCast)
@@ -1830,13 +1830,12 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 		class CCDNarrowPhaseCollector : public CastShapeCollector
 		{
 		public:
-										CCDNarrowPhaseCollector(const BodyManager &inBodyManager, ContactConstraintManager &inContactConstraintManager, SoftBodyContactListener *inSoftBodyContactListener, CCDBody &inCCDBody, ShapeCastResult &inResult, float inDeltaTime) :
+										CCDNarrowPhaseCollector(const BodyManager &inBodyManager, ContactConstraintManager &inContactConstraintManager, SoftBodyContactListener *inSoftBodyContactListener, CCDBody &inCCDBody, ShapeCastResult &inResult) :
 				mBodyManager(inBodyManager),
 				mContactConstraintManager(inContactConstraintManager),
 				mSoftBodyContactListener(inSoftBodyContactListener),
 				mCCDBody(inCCDBody),
-				mResult(inResult),
-				mDeltaTime(inDeltaTime)
+				mResult(inResult)
 			{
 			}
 
@@ -1851,10 +1850,11 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 
 					// Calculate how much we can add to the fraction to penetrate the collision point by mMaxPenetration.
 					// Note that the normal is pointing towards body 2!
+					// delta_pos is the motion relative to body 2.
 					// Let the extra distance that we can travel along delta_pos be 'dist': mMaxPenetration / dist = cos(angle between normal and delta_pos) = normal . delta_pos / |delta_pos|
 					// <=> dist = mMaxPenetration * |delta_pos| / normal . delta_pos
 					// Converting to a faction: delta_fraction = dist / |delta_pos| = mLinearCastTreshold / normal . delta_pos
-					float denominator = normal.Dot(mCCDBody.mDeltaPosition);
+					float denominator = normal.Dot(mRelativeMotion);
 					if (denominator > mCCDBody.mMaxPenetration) // Avoid dividing by zero, if extra hit fraction > 1 there's also no point in continuing
 					{
 						float fraction_plus_slop = fraction + mCCDBody.mMaxPenetration / denominator;
@@ -1925,8 +1925,9 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 							mCCDBody.mFractionPlusSlop = fraction_plus_slop;
 							mResult = inResult;
 
-							// Result was assuming body 2 is not moving, but it is, so we need to correct for it
-							Vec3 movement2 = fraction * sCalculateBodyMotion(body2, mDeltaTime);
+							// Result is where body 2 is now, but it hits where body 2 is at that time, so we need to correct for it
+							Vec3 movement2 = mOffset2 + fraction * mMotion2;
+							mMovement2 = movement2;
 							if (!movement2.IsNearZero())
 							{
 								mResult.mContactPointOn1 += movement2;
@@ -1946,6 +1947,10 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 
 			bool						mValidateBodyPair = true;			///< If we still have to call the ValidateContactPoint for this body pair
 			bool						mRejectAll = false;					///< Reject all further contacts between this body pair
+			Vec3						mRelativeMotion = Vec3::sZero();	///< Motion of body 1 relative to body 2 during the cast
+			Vec3						mMotion2 = Vec3::sZero();			///< Motion of body 2 during the cast
+			Vec3						mOffset2 = Vec3::sZero();			///< Where body 2 is at the start of the cast relative to its current position
+			Vec3						mMovement2 = Vec3::sZero();			///< Where body 2 is at the closest hit relative to its current position
 
 		private:
 			const BodyManager &			mBodyManager;
@@ -1953,18 +1958,13 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 			SoftBodyContactListener *	mSoftBodyContactListener;
 			CCDBody &					mCCDBody;
 			ShapeCastResult &			mResult;
-			float						mDeltaTime;
 		};
-
-		// Narrowphase collector
-		ShapeCastResult cast_shape_result;
-		CCDNarrowPhaseCollector np_collector(mBodyManager, mContactManager, mSoftBodyContactListener, ccd_body, cast_shape_result, ioContext->mStepDeltaTime);
 
 		// This collector wraps the narrowphase collector and collects the closest hit
 		class CCDBroadPhaseCollector : public CastShapeBodyCollector
 		{
 		public:
-										CCDBroadPhaseCollector(const CCDBody &inCCDBody, const Body &inBody1, const RShapeCast &inShapeCast, ShapeCastSettings &inShapeCastSettings, SimShapeFilterWrapper &inShapeFilter, CCDNarrowPhaseCollector &ioCollector, const BodyManager &inBodyManager, PhysicsUpdateContext::Step *inStep, float inDeltaTime) :
+										CCDBroadPhaseCollector(const CCDBody &inCCDBody, const Body &inBody1, const RShapeCast &inShapeCast, ShapeCastSettings &inShapeCastSettings, SimShapeFilterWrapper &inShapeFilter, CCDNarrowPhaseCollector &ioCollector, const BodyManager &inBodyManager, PhysicsUpdateContext::Step *inStep, float inDeltaTime, float inStartFraction, const BodyID *inIgnored, int inNumIgnored) :
 				mCCDBody(inCCDBody),
 				mBody1(inBody1),
 				mBody1Extent(inShapeCast.mShapeWorldBounds.GetExtent()),
@@ -1974,22 +1974,29 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 				mCollector(ioCollector),
 				mBodyManager(inBodyManager),
 				mStep(inStep),
-				mDeltaTime(inDeltaTime)
+				mDeltaTime(inDeltaTime),
+				mStartFraction(inStartFraction),
+				mIgnored(inIgnored),
+				mNumIgnored(inNumIgnored)
 			{
 			}
 
 			virtual void				AddHit(const BroadPhaseCastResult &inResult) override
 			{
-				JPH_ASSERT(inResult.mFraction <= GetEarlyOutFraction(), "This hit should not have been passed on to the collector");
-
 				// Test if we're colliding with ourselves
 				if (mBody1.GetID() == inResult.mBodyID)
 					return;
 
-				// Avoid treating duplicates, if both bodies are doing CCD then only consider collision if body ID < other body ID
+				// Test if this is what we move along with since we hit it
+				for (int i = 0; i < mNumIgnored; ++i)
+					if (mIgnored[i] == inResult.mBodyID)
+						return;
+
+				// Avoid treating duplicates, if both bodies are doing CCD then only consider collision if body ID < other body ID.
+				// In the rest of the step after a hit there is no response, so each body has to look for itself.
 				const Body &body2 = mBodyManager.GetBody(inResult.mBodyID);
 				const CCDBody *ccd_body2 = sGetCCDBody(body2, mStep);
-				if (ccd_body2 != nullptr && mCCDBody.mBodyID1 > ccd_body2->mBodyID1)
+				if (ccd_body2 != nullptr && mNumIgnored == 0 && mCCDBody.mBodyID1 > ccd_body2->mBodyID1)
 					return;
 
 				// Test group filter
@@ -2001,24 +2008,38 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 					return;
 
 				// Get relative movement of these two bodies
-				Vec3 direction = mShapeCast.mDirection - sCalculateBodyMotion(body2, mDeltaTime);
+				Vec3 whole_motion2 = sCalculateBodyMotion(body2, mDeltaTime);
+				Vec3 motion2 = (1.0f - mStartFraction) * whole_motion2;
+				Vec3 direction = mShapeCast.mDirection - motion2;
 
 				// Test if the remaining movement is less than our movement threshold
 				if (direction.LengthSq() < mCCDBody.mLinearCastThresholdSq)
 					return;
 
-				// Get the bounds of 2, widen it by the extent of 1 and test a ray to see if it hits earlier than the current early out fraction
-				AABox bounds = body2.GetWorldSpaceBounds();
+				// We cast against body 2 where it is now, so we have to start where body 1 is relative to body 2 at the start of the cast.
+				// The bounds of a body that has already moved may not have been updated yet.
+				Vec3 offset2 = sCalculateBodyOffset(ccd_body2, whole_motion2, mStartFraction);
+				RMat44 start = mShapeCast.mCenterOfMassStart;
+				start.SetTranslation(start.GetTranslation() - offset2);
+				AABox start_bounds = mShapeCast.mShapeWorldBounds;
+				start_bounds.Translate(-offset2);
+
+				// Get the bounds of 2, widen it by the extent of 1 and test a ray to see if it hits earlier than the closest hit until now.
+				// This is a fraction of the relative motion, the fraction the broadphase knows of is one of the motion of body 1 so we don't update that.
+				AABox bounds = ccd_body2 != nullptr || whole_motion2.IsNearZero()? body2.GetWorldSpaceBounds() : body2.GetShape()->GetWorldSpaceBounds(body2.GetCenterOfMassTransform(), Vec3::sOne());
 				bounds.mMin -= mBody1Extent;
 				bounds.mMax += mBody1Extent;
-				float hit_fraction = RayAABox(Vec3(mShapeCast.mCenterOfMassStart.GetTranslation()), RayInvDirection(direction), bounds.mMin, bounds.mMax);
-				if (hit_fraction > GetPositiveEarlyOutFraction()) // If early out fraction <= 0, we have the possibility of finding a deeper hit so we need to clamp the early out fraction
+				float hit_fraction = RayAABox(Vec3(start_bounds.GetCenter()), RayInvDirection(direction), bounds.mMin, bounds.mMax);
+				if (hit_fraction > max(FLT_MIN, mCCDBody.mFractionPlusSlop)) // If the fraction <= 0, we have the possibility of finding a deeper hit so we need to clamp it
 					return;
 
 				// Reset collector (this is a new body pair)
-				mCollector.ResetEarlyOutFraction(GetEarlyOutFraction());
+				mCollector.ResetEarlyOutFraction(mCCDBody.mFractionPlusSlop);
 				mCollector.mValidateBodyPair = true;
 				mCollector.mRejectAll = false;
+				mCollector.mRelativeMotion = direction;
+				mCollector.mMotion2 = motion2;
+				mCollector.mOffset2 = offset2;
 
 				// Set body ID on shape filter
 				mShapeFilter.SetBody2(&body2);
@@ -2027,12 +2048,8 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 				mShapeCastSettings.mActiveEdgeMovementDirection = direction;
 
 				// Do narrow phase collision check
-				RShapeCast relative_cast(mShapeCast.mShape, mShapeCast.mScale, mShapeCast.mCenterOfMassStart, direction, mShapeCast.mShapeWorldBounds);
+				RShapeCast relative_cast(mShapeCast.mShape, mShapeCast.mScale, start, direction, start_bounds);
 				body2.GetTransformedShape().CastShape(relative_cast, mShapeCastSettings, mShapeCast.mCenterOfMassStart.GetTranslation(), mCollector, mShapeFilter.GetFilter());
-
-				// Update early out fraction based on narrow phase collector
-				if (!mCollector.mRejectAll)
-					UpdateEarlyOutFraction(mCollector.GetEarlyOutFraction());
 			}
 
 			const CCDBody &				mCCDBody;
@@ -2045,19 +2062,100 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 			const BodyManager &			mBodyManager;
 			PhysicsUpdateContext::Step *mStep;
 			float						mDeltaTime;
+			float						mStartFraction;						///< Fraction of the step at which the cast starts
+			const BodyID *				mIgnored;							///< The bodies that have hit each other at that time and move on together (none when casting the whole step)
+			int							mNumIgnored;
 		};
 
-		// Create shape filter
-		SimShapeFilterWrapper shape_filter(mSimShapeFilter, &body);
+		// Cast inBody from inStart at inStartFraction of the step until its end over io_cast.mDeltaPosition, filling in io_cast with the closest hit.
+		// Note that we use the non-locking interface as we know the broadphase cannot be modified at this point.
+		auto cast_body = [&](const Body &inBody, CCDBody &ioCast, RVec3Arg inStart, float inStartFraction, const BodyID *inIgnored, int inNumIgnored, ShapeCastResult &outResult) -> Vec3
+		{
+			SimShapeFilterWrapper shape_filter(mSimShapeFilter, &inBody);
+			CCDNarrowPhaseCollector np_collector(mBodyManager, mContactManager, mSoftBodyContactListener, ioCast, outResult);
+			RMat44 start = inBody.GetCenterOfMassTransform();
+			start.SetTranslation(inStart);
+			RShapeCast shape_cast(inBody.GetShape(), Vec3::sOne(), start, ioCast.mDeltaPosition);
+			CCDBroadPhaseCollector bp_collector(ioCast, inBody, shape_cast, settings, shape_filter, np_collector, mBodyManager, ioStep, ioContext->mStepDeltaTime, inStartFraction, inIgnored, inNumIgnored);
+
+			// The broadphase has the bodies where they started the step, so we go through it from there too
+			Vec3 passed(inStart - inBody.GetCenterOfMassPosition());
+			AABox bounds = shape_cast.mShapeWorldBounds;
+			bounds.Translate(-passed);
+			mBroadPhase->CastAABoxNoLock({ bounds, passed + shape_cast.mDirection }, bp_collector, GetDefaultBroadPhaseLayerFilter(inBody.GetObjectLayer()), GetDefaultLayerFilter(inBody.GetObjectLayer()));
+			return np_collector.mMovement2;
+		};
+
+		// What two bodies move together in a whole step once they have hit: a body that has already moved is followed, two that are both
+		// casting go on as their common center of mass does, which their hit doesn't change. Nothing if the other one is standing still.
+		auto get_common_motion = [&](const Body &inBody, Vec3Arg inMotion, const Body &inOther) -> Vec3
+		{
+			Vec3 motion2 = sCalculateBodyMotion(inOther, ioContext->mStepDeltaTime);
+			if (sGetCCDBody(inOther, ioStep) == nullptr)
+				return motion2;
+			float inv_m1 = inBody.GetMotionPropertiesUnchecked()->GetInverseMassUnchecked();
+			float inv_m2 = inOther.GetMotionPropertiesUnchecked()->GetInverseMassUnchecked();
+			float sum = inv_m1 + inv_m2;
+			return sum > 0.0f? (inv_m2 * inMotion + inv_m1 * motion2) / sum : motion2;
+		};
+
+		// How far body 1 of inCCDBody still gets in the rest of the step after hitting inBody2, moving along with it. Without this it would lose the motion
+		// they have in common as well, and what moves together would be torn apart by touching. If body 2 is casting too it gets no further by itself than
+		// this hit (see JobResolveCCDContacts), so the two move on together, as far as both can. This is cast for as the whole step was: what is hit on the
+		// way is moved along with from there on.
+		auto get_rest_step = [&](const Body &inBody1, const CCDBody &inCCDBody, const Body &inBody2) -> Vec3
+		{
+			Vec3 motion = get_common_motion(inBody1, inCCDBody.mDeltaPosition, inBody2);
+
+			struct Member
+			{
+				const Body *	mBody;
+				const CCDBody *	mCCDBody;
+				RVec3			mStart;
+			};
+			Member members[2] = { { &inBody1, &inCCDBody, inBody1.GetCenterOfMassPosition() + inCCDBody.mFractionPlusSlop * inCCDBody.mDeltaPosition } };
+			int num_members = 1;
+			if (const CCDBody *ccd_body2 = sGetCCDBody(inBody2, ioStep))
+				members[num_members++] = { &inBody2, ccd_body2, inBody2.GetCenterOfMassPosition() + inCCDBody.mFractionPlusSlop * ccd_body2->mDeltaPosition };
+			BodyID ignored[3] = { inBody1.GetID(), inBody2.GetID(), BodyID() };
+
+			constexpr int cMaxHits = 4;
+			Vec3 step = Vec3::sZero();
+			float fraction = inCCDBody.mFractionPlusSlop;
+			for (int i = 0; i < cMaxHits && fraction < 1.0f && !motion.IsNearZero(); ++i)
+			{
+				Vec3 delta = (1.0f - fraction) * motion;
+				float moved = 1.0f;
+				BodyID hit;
+				for (const Member *m = members; m < members + num_members; ++m)
+					if (delta.LengthSq() > m->mCCDBody->mLinearCastThresholdSq) // Otherwise too little to pass through anything, as in JobIntegrateVelocity
+					{
+						CCDBody cast(m->mBody->GetID(), delta, m->mCCDBody->mLinearCastThresholdSq, m->mCCDBody->mMaxPenetration);
+						ShapeCastResult result;
+						(void)cast_body(*m->mBody, cast, m->mStart + step, fraction, ignored, 3, result);
+						if (!cast.mBodyID2.IsInvalid() && cast.mFractionPlusSlop < moved)
+						{
+							moved = cast.mFractionPlusSlop;
+							hit = cast.mBodyID2;
+						}
+					}
+				step += moved * delta;
+				if (hit.IsInvalid())
+					break;
+				fraction += moved * (1.0f - fraction);
+				ignored[2] = hit;
+				motion = get_common_motion(inBody1, motion, mBodyManager.GetBody(hit));
+			}
+			return step;
+		};
 
 	#ifdef JPH_TRACK_SIMULATION_STATS
 		uint64 start_tick = GetProcessorTickCount();
 	#endif
 
-		// Check if we collide with any other body. Note that we use the non-locking interface as we know the broadphase cannot be modified at this point.
-		RShapeCast shape_cast(body.GetShape(), Vec3::sOne(), body.GetCenterOfMassTransform(), ccd_body.mDeltaPosition);
-		CCDBroadPhaseCollector bp_collector(ccd_body, body, shape_cast, settings, shape_filter, np_collector, mBodyManager, ioStep, ioContext->mStepDeltaTime);
-		mBroadPhase->CastAABoxNoLock({ shape_cast.mShapeWorldBounds, shape_cast.mDirection }, bp_collector, broadphase_layer_filter, object_layer_filter);
+		// Check if we collide with any other body
+		ShapeCastResult cast_shape_result;
+		Vec3 movement2 = cast_body(body, ccd_body, body.GetCenterOfMassPosition(), 0.0f, nullptr, 0, cast_shape_result);
 
 	#ifdef JPH_TRACK_SIMULATION_STATS
 		uint64 num_ticks = GetProcessorTickCount() - start_tick;
@@ -2071,7 +2169,7 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 
 			// Determine contact manifold
 			ContactManifold manifold;
-			manifold.mBaseOffset = shape_cast.mCenterOfMassStart.GetTranslation();
+			manifold.mBaseOffset = body.GetCenterOfMassPosition();
 			ManifoldBetweenTwoFaces(cast_shape_result.mContactPointOn1, cast_shape_result.mContactPointOn2, cast_shape_result.mPenetrationAxis, mPhysicsSettings.mManifoldTolerance, cast_shape_result.mShape1Face, cast_shape_result.mShape2Face, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
 			manifold.mSubShapeID1 = cast_shape_result.mSubShapeID1;
 			manifold.mSubShapeID2 = cast_shape_result.mSubShapeID2;
@@ -2108,6 +2206,10 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 				}
 				else
 					ccd_body.mContactPointOn2 = manifold.mBaseOffset + cast_shape_result.mContactPointOn2;
+				ccd_body.mR2 = Vec3(ccd_body.mContactPointOn2 - body2.GetCenterOfMassPosition()) - movement2;
+
+				// Move on with the other body in the rest of the step
+				ccd_body.mRestStep = get_rest_step(body, ccd_body, body2);
 			}
 		}
 	}
@@ -2265,7 +2367,8 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 						// This means that at this point we have triggered a contact point add/persist for our further hit by accident for the other body.
 						// We accept this as calling the contact point callbacks here would require persisting the manifolds up to this point and doing the callbacks single threaded.
 						ccd_body2->mBodyID2 = BodyID();
-						ccd_body2->mFractionPlusSlop = ccd_body->mFraction;
+						ccd_body2->mFractionPlusSlop = ccd_body->mFractionPlusSlop; // Both at the same time
+						ccd_body2->mRestStep = ccd_body->mRestStep;
 					}
 				}
 
@@ -2286,7 +2389,7 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 					if (body2.IsRigidBody())
 					{
 						// Calculate contact point velocity for body 2
-						Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - body2.GetCenterOfMassPosition());
+						Vec3 r2 = ccd_body->mR2;
 						Vec3 v2 = body2.GetPointVelocityCOM(r2);
 
 						// Calculate relative contact velocity
@@ -2412,8 +2515,8 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 				}
 			}
 
-			// Update body position
-			body1.AddPositionStep(ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop);
+			// Update body position: up to the hit, and from there along with what it hit
+			body1.AddPositionStep(ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop + ccd_body->mRestStep);
 
 			// If the body was activated due to an earlier CCD step it will have an index in the active
 			// body list that it higher than the highest one we processed during FindCollisions
